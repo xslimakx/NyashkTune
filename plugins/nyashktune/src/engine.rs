@@ -390,6 +390,8 @@ pub struct Engine {
     n_slope: f64, // the same for the lightly smoothed pitch
     centre: f64,      // note centre: vibrato taken out (midpoint of its last peak and trough)
     vib_sm: f64,      // lightly smoothed pitch the vibrato turning points are found on
+    vib_mean: f64,    // the pitch averaged over about a vibrato period
+    mean_fast: bool,  // vib_mean is moving faster than a vibrato moves it
     in_vib: bool,     // the voice is in a recognised vibrato (the centre is its midpoint)
     vib_w: f64,       // 0..1, eased: how much of (pitch - centre) is kept as vibrato
     glide: f64,       // where the output is heading: glides onto a new note with Note Transition
@@ -407,6 +409,9 @@ pub struct Engine {
 }
 
 #[inline]
+#[cfg(test)]
+thread_local! { pub static DBG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 fn rd(r: &[f32], mask: i64, k: i64) -> f32 {
     r[(k & mask) as usize]
 }
@@ -514,6 +519,8 @@ impl Engine {
             n_slope: 0.0,
             centre: 60.0,
             vib_sm: 60.0,
+            vib_mean: 60.0,
+            mean_fast: false,
             in_vib: false,
             vib_w: 0.0,
             glide: 0.0,
@@ -944,6 +951,21 @@ impl Engine {
             e += v * v;
         }
         let rms_db = 10.0 * (e / wlen as f64 + 1e-12).log10();
+        // how evenly the window is filled: a note starting (or stopping) inside it reads sharp -
+        // the autocorrelation of a signal that fills only the end of the window falls off with the
+        // lag, which pulls its peak to a shorter lag (a sung B4 onset read up to 2.6 st high, the
+        // target jumped to the next scale note and back on almost every note start)
+        let half = wlen / 2;
+        let (mut ea, mut eb) = (0.0f64, 0.0f64);
+        for i in 0..wlen {
+            let v = self.pre[i] * self.pre[i];
+            if i < half {
+                ea += v;
+            } else {
+                eb += v;
+            }
+        }
+        let balance = ea.min(eb) / ea.max(eb).max(1e-20);
         // autocorrelation by FFT
         self.pfft.forward(&mut self.pre[..nfft], &mut self.pim[..nfft]);
         for i in 0..nfft {
@@ -1033,6 +1055,15 @@ impl Engine {
                 }
             }
         }
+        // a window filled unevenly (a note starting or stopping in it) gives a biased reading: at
+        // a start wait for the next frames (~4 ms each), at an end keep the period we follow
+        if balance < 0.4 && pick.is_some() {
+            pick = if eb > ea || self.prev_tau <= 0.0 {
+                None
+            } else {
+                keys.iter().copied().filter(|k| ((k.0 as f64) / self.prev_tau).ln().abs() < 0.03).max_by(|a, b| a.1.total_cmp(&b.1))
+            };
+        }
         let gate_open = rms_db > self.p.gate_db as f64;
         let wl_in = (wlen * self.decim) as i64;
         let mut frame = Frame { time: self.w - wl_in / 2, period: self.last_period as f32, voiced: false };
@@ -1049,6 +1080,11 @@ impl Engine {
             }
         }
         self.hold_run = 0;
+        #[cfg(test)]
+        if DBG.with(|d| d.get()) {
+            let t = (self.w as f64 - (wlen * self.decim) as f64 / 2.0) / self.fs;
+            eprintln!("F {t:.3} rms {rms_db:.0} bal {balance:.2} prev {:.1} pick {:?} keys {:?}", self.prev_tau, pick.map(|p| (p.0, (p.1 * 100.0).round() / 100.0, 69.0 + 12.0 * (self.fs_dec / p.0 as f64 / 440.0).log2())), keys.iter().map(|k| (k.0, (k.1 * 100.0).round() / 100.0)).collect::<Vec<_>>());
+        }
         match pick {
             Some((t, v)) if v > 0.45 && gate_open => {
                 let (a, b, c) = (self.nsdf[t - 1], self.nsdf[t], self.nsdf[t + 1]);
@@ -1215,12 +1251,24 @@ impl Engine {
             }
         }
         // Tolerance (an 8 c / 15 ms guard even when off, against flicker right on a note border)
-        let d_cur = (basis - cur as f64).abs();
-        let past = d_cur > 0.5 + tol.max(0.08);
+        // Measured from the real border, where the target changes: between neighbouring semitones
+        // that is half-way, but in a scale the border between two scale notes a whole tone (or
+        // more) apart lies a semitone (or more) from each. Measured as "0.5 st from the current
+        // note" the guard and Tolerance did nothing in a scale: a voice hovering on C in E major
+        // flipped B <-> C# (a whole tone) every few blocks.
+        let dir = (basis - cur as f64).signum();
+        let beyond = |e: &Self, m: f64| m <= 0.0 || e.target_for(basis - dir * m).map(|t| t.0) != Some(cur);
+        // the small anti-flicker guard grows with the step it would cause: a whole-tone flip
+        // (B <-> C# in E major) is heard far more than a semitone one
+        let fl = basis.floor() as i32;
+        let below = (fl - 11..=fl).rev().find(|m| self.is_allowed(*m)).unwrap_or(fl);
+        let above = (fl + 1..=fl + 12).find(|m| self.is_allowed(*m)).unwrap_or(fl + 1);
+        let guard = 0.08 * ((above - below) as f64).clamp(1.0, 2.0);
+        let past = beyond(self, tol.max(guard));
         let hold = (self.p.tol_ms as f64 / 1000.0).clamp(0.0, 0.3).max(0.015);
         // past the Tolerance border, but not past the small guard: allowed after a longer while, so
         // the guard only stops quick flicker and never keeps a note the voice has clearly left
-        let past_border = d_cur > 0.5 + tol;
+        let past_border = beyond(self, tol);
         // While the voice glides from note to note (the centre moves faster than 8 st/s) no note is
         // chosen on the way: a slide 60 -> 58 used to settle on 59 first and pull the voice up to it
         // for a while. The far rule above still catches real jumps.
@@ -1235,7 +1283,9 @@ impl Engine {
                 self.cand_note = best;
                 self.cand_age = 0.0;
             }
-            if (past && self.cand_age >= hold) || self.cand_age >= hold + hold.max(0.035) {
+            // (the longer wait still needs the voice a little past the border: right on it, the
+            // note it is on is as right as the other one, and flipping costs a jump)
+            if (past && self.cand_age >= hold) || (self.cand_age >= hold + hold.max(0.035) && beyond(self, 0.5 * guard)) {
                 switch(self, best);
             }
         } else {
@@ -1252,6 +1302,16 @@ impl Engine {
         self.clock += dt;
         let t = self.clock;
         self.vib_sm += (midi - self.vib_sm) * (1.0 - (-dt / 0.008).exp());
+        let mean_before = self.vib_mean;
+        self.vib_mean += (midi - self.vib_mean) * (1.0 - (-dt / 0.06).exp());
+        // the average pitch moving faster than any vibrato can move it (> 10 st/s; a 5.5 Hz
+        // vibrato of +-0.6 st moves it ~9): a step to another note, its old turning points go
+        // (once, when it starts: the turning points found after that are the new note's)
+        let fast = dt > 0.0 && ((self.vib_mean - mean_before) / dt).abs() > 10.0;
+        if fast && !self.mean_fast {
+            self.forget_turns();
+        }
+        self.mean_fast = fast;
         let s = self.vib_sm;
         const TURN: f64 = 0.06; // 6 c back from the extreme = a turning point
         if self.rising {
@@ -1289,7 +1349,15 @@ impl Engine {
         let repeats = again(self.tp_max, self.tp_max_prev) || again(self.tp_min, self.tp_min_prev);
         // (pairs across a step cannot happen: a step forgets the turning points, see forget_turns)
         let _ = repeats;
-        let vibrato = hi.is_finite()
+        // A step the detector reads as a quick glide (no jump > 0.8 st inside one block, so the
+        // turning points are not forgotten) used to pair the old note's last trough with the new
+        // note's first peak: the "centre" sat between the two notes and with a key set picked the
+        // scale note on the wrong side (sung 56.96 in C minor pentatonic went to G, not Bb) for a
+        // quarter of a second. A vibrato's midpoint is where the voice is on average over about a
+        // period; a stale pair's is not.
+        let fresh = (0.5 * (hi + lo) - self.vib_mean).abs() < 0.3;
+        let vibrato = fresh
+            && hi.is_finite()
             && lo.is_finite()
             && hi > lo
             && hi - lo < 2.0
@@ -1339,6 +1407,7 @@ impl Engine {
             self.n_prev = midi;
             self.n_slope = 0.0;
             self.vib_sm = midi;
+            self.vib_mean = midi;
             self.ext = midi;
             self.tp_max = (f64::NAN, -1.0);
             self.tp_min = (f64::NAN, -1.0);
@@ -2308,6 +2377,257 @@ mod fuzz_tests {
             println!("scale {scale} vibrato {keep}: longest pull > {lim} st: {ms:.0} ms (max {maxc:.2} st)");
             assert!(ms <= 20.0, "scale {scale} vibrato {keep}: pulled > {lim} st for {ms:.0} ms (max {maxc:.2} st)");
         }
+    }
+
+    /// Key / scale: whatever is sung - scale notes, notes outside the scale, sung up to 45 c off,
+    /// with or without vibrato - the target is always a note of the scale (the nearest one to the
+    /// sung pitch), and with Speed 0 the output sits on it. Every scale, in many keys.
+    #[test]
+    fn never_tunes_outside_the_scale() {
+        let fs = 48000.0;
+        let dur = 0.32;
+        let mut combos: Vec<(usize, usize)> = Vec::new();
+        for key in 0..12 {
+            combos.push((1, key)); // major, every key
+            combos.push((6, key)); // minor pentatonic (gaps of 3 st), every key
+        }
+        for scale in 2..CUSTOM_SCALE {
+            if scale != 6 {
+                combos.push((scale, (scale * 5) % 12));
+            }
+        }
+        let mut report = Vec::new();
+        for (ci, &(scale, key)) in combos.iter().enumerate() {
+            let mask = allowed_mask(scale, key, 0);
+            let ok = |m: i32| (mask >> m.rem_euclid(12)) & 1 == 1;
+            let nearest = |v: f64| -> (i32, f64) {
+                let mut best = (0, 1e9);
+                for m in (v as i32 - 8)..=(v as i32 + 8) {
+                    if ok(m) && (v - m as f64).abs() < best.1 {
+                        best = (m, (v - m as f64).abs());
+                    }
+                }
+                // how far v is from the border to the next-nearest scale note
+                let mut second = 1e9f64;
+                for m in (v as i32 - 8)..=(v as i32 + 8) {
+                    if ok(m) && m != best.0 {
+                        second = second.min((v - m as f64).abs());
+                    }
+                }
+                (best.0, 0.5 * (second - best.1))
+            };
+            // every chromatic note from G3 to G4 in a shuffled order, each sung a bit off
+            let mut seed = 777u32 + ci as u32 * 13;
+            let mut notes: Vec<f64> = (55..=67).map(|m| m as f64).collect();
+            for i in (1..notes.len()).rev() {
+                let j = ((xorshift(&mut seed) * (i + 1) as f32) as usize).min(i);
+                notes.swap(i, j);
+            }
+            let offs: Vec<f64> = notes.iter().map(|_| (xorshift(&mut seed) as f64 - 0.5) * 0.9).collect();
+            let sung_at = |k: usize| notes[k] + offs[k];
+            for (keep, retune) in [(false, 0.0f32), (true, 0.0), (true, 15.0)] {
+                let curve = |t: f64| {
+                    let k = ((t / dur) as usize).min(notes.len() - 1);
+                    sung_at(k) + if keep { 0.15 * (2.0 * PI * 5.5 * t).sin() } else { 0.0 }
+                };
+                let x = sung(fs, curve, dur * notes.len() as f64 + 0.25);
+                let mut e = Engine::new(fs, 70.0);
+                let lat = e.latency_samples() as usize;
+                let mut p = Params::default();
+                p.scale = scale;
+                p.key = key;
+                p.keep_vibrato = keep;
+                p.retune_ms = retune;
+                p.transition_ms = retune;
+                let mut out = Vec::with_capacity(x.len());
+                let mut tg: Vec<(f64, i32)> = Vec::new();
+                let mut dbg: Vec<String> = Vec::new();
+                for (i, ch) in x.chunks(64).enumerate() {
+                    e.set_params(&p);
+                    for &s in ch {
+                        out.push(e.process_frame([s, s], 1)[0]);
+                    }
+                    let t = i as f64 * 64.0 / fs;
+                    tg.push((t, if e.meters.voiced && e.meters.target > 0.0 { e.meters.target as i32 } else { 0 }));
+                    let det = if e.meters.voiced { 69.0 + 12.0 * (e.meters.hz as f64 / 440.0).log2() } else { 0.0 };
+                    dbg.push(format!("{:>5.0}ms sung {:.2} det {det:.2} centre {:.2} vib {} w {:.2} cur {} cand {} far {} corr {:.2}", t * 1000.0, curve(t), e.centre, e.in_vib as u8, e.vib_w, e.cur_note, e.cand_note, e.far_note, e.corr_sm));
+                }
+                let mut bad = Vec::new();
+                for (t, m) in &tg {
+                    if *m != 0 && !ok(*m) {
+                        bad.push(format!("target {m} (outside the scale) at {:.2} s", t));
+                        break;
+                    }
+                }
+                for k in 0..notes.len() {
+                    let (want, margin) = nearest(sung_at(k));
+                    if margin < 0.2 {
+                        continue; // right on a border between two scale notes: either is right
+                    }
+                    let t0 = k as f64 * dur;
+                    // the end of the note: the choice has settled
+                    let late: Vec<i32> = tg.iter().filter(|(t, _)| *t > t0 + 0.2 && *t < t0 + dur - 0.01).map(|v| v.1).collect();
+                    if late.iter().any(|m| *m != want) && std::env::var("TRACE").is_ok() {
+                        for (i, (t, _)) in tg.iter().enumerate() {
+                            if *t > t0 - 0.03 && *t < t0 + dur && i % 3 == 0 {
+                                println!("  {}", dbg[i]);
+                            }
+                        }
+                    }
+                    if late.iter().any(|m| *m != want) {
+                        bad.push(format!("sung {:.2}: target {:?}, nearest scale note {want}", sung_at(k), late.iter().find(|m| **m != want)));
+                    }
+                    // the mean over one vibrato period (5.5 Hz: 182 ms) near the end of the note
+                    let m = (0..10).map(|j| pitch_at(&out, ((t0 + 0.12 + j as f64 * 0.0182) * fs) as usize + lat, fs)).sum::<f64>() / 10.0;
+                    // (with the vibrato kept, the centre of a 5.5 Hz vibrato is known to ~10 c)
+                    let lim = if keep { 0.13 } else if retune > 0.0 { 0.12 } else { 0.08 };
+                    if (m - want as f64).abs() > lim {
+                        if std::env::var("TRACE").is_ok() {
+                            for (i, (t, _)) in tg.iter().enumerate() {
+                                if *t > t0 - 0.03 && *t < t0 + dur && i % 3 == 0 {
+                                    println!("  {}", dbg[i]);
+                                }
+                            }
+                        }
+                        bad.push(format!("sung {:.2}: output {m:.2}, should be {want}", sung_at(k)));
+                    }
+                }
+                if !bad.is_empty() {
+                    report.push(format!("{} key {key} vibrato {keep} speed {retune}: {}", SCALE_NAMES[scale], bad.join("; ")));
+                }
+            }
+        }
+        for r in &report {
+            println!("{r}");
+        }
+        assert!(report.is_empty(), "{} runs tuned to a wrong note", report.len());
+    }
+
+    /// Note starts after a breath: the first frames of a note (it fills only the end of the
+    /// analysis window) used to read 1-2.6 st sharp, so in E major a B started on C# for 30-80 ms
+    /// and flipped back - on almost every note of a real take. Short notes with a 12 ms attack
+    /// after silence, B / C# / D# / E sung a little flat or sharp: the target goes straight to
+    /// the note and stays there.
+    #[test]
+    fn note_starts_do_not_flash_the_next_note() {
+        let fs = 48000.0;
+        let seq = [59.2f64, 60.9, 59.1, 63.15, 64.1, 58.85, 61.2, 59.3, 63.0, 59.05];
+        let (note_len, gap) = (0.35, 0.12);
+        let per = note_len + gap;
+        let mut x = Vec::new();
+        for &m in &seq {
+            let v = sung(fs, |_| m, note_len);
+            for (i, s) in v.iter().enumerate() {
+                let t = i as f64 / fs;
+                let env = (t / 0.012).min(1.0) * ((note_len - t) / 0.02).clamp(0.0, 1.0);
+                x.push(s * env as f32);
+            }
+            x.extend(std::iter::repeat(0.0f32).take((gap * fs) as usize));
+        }
+        for keep in [false, true] {
+            let mut e = Engine::new(fs, 70.0);
+            let mut p = Params::default();
+            p.key = 4;
+            p.scale = 1;
+            p.keep_vibrato = keep;
+            let mut wrong = Vec::new();
+            for (i, ch) in x.chunks(64).enumerate() {
+                e.set_params(&p);
+                for &s in ch {
+                    e.process_frame([s, s], 1);
+                }
+                let t = i as f64 * 64.0 / fs;
+                let k = (t / per) as usize;
+                let tau = t - k as f64 * per;
+                if k < seq.len() && tau > 0.0 && tau < note_len - 0.03 && e.meters.voiced && e.meters.target > 0.0 {
+                    let want = seq[k].round() as i32;
+                    let tg = e.meters.target as i32;
+                    if tg != want && (tg - want).rem_euclid(12) != 0 {
+                        wrong.push((k, tg, (tau * 1000.0) as i32));
+                    }
+                }
+            }
+            wrong.dedup_by_key(|w| w.0);
+            println!("vibrato {keep}: notes that started on a wrong note: {wrong:?}");
+            assert!(wrong.is_empty(), "vibrato {keep}: note starts flashed a wrong note: {wrong:?}");
+        }
+    }
+
+    /// A voice hovering right between two scale notes a whole tone apart (F# in C major) must not
+    /// flip between F and G: the anti-flicker guard has to work in a scale too, not only
+    /// between neighbouring semitones.
+    #[test]
+    fn no_flicker_between_scale_notes() {
+        let fs = 48000.0;
+        let mut seed = 11u32;
+        let jit: Vec<f64> = (0..400).map(|_| (xorshift(&mut seed) as f64 - 0.5) * 0.22).collect();
+        let x = sung(fs, |t| 66.0 + jit[((t * 120.0) as usize).min(399)], 3.0);
+        let mut fails = Vec::new();
+        // (without any Tolerance the target follows the nearest note, as in the chromatic test)
+        for (keep, tol_c, tol_ms, limit) in [(false, 0.0f32, 0.0f32, 3usize), (false, 20.0, 0.0, 3), (false, 0.0, 100.0, 3), (true, 0.0, 0.0, 3), (true, 20.0, 0.0, 3), (true, 0.0, 100.0, 3)] {
+            let mut e = Engine::new(fs, 70.0);
+            let mut p = Params::default();
+            p.scale = 1;
+            p.key = 0;
+            p.keep_vibrato = keep;
+            p.tol_cents = tol_c;
+            p.tol_ms = tol_ms;
+            let (mut switches, mut last) = (0, 0.0f32);
+            for (i, ch) in x.chunks(128).enumerate() {
+                e.set_params(&p);
+                for &s in ch {
+                    e.process_frame([s, s], 1);
+                }
+                let t = e.meters.target;
+                if i as f64 * 128.0 / fs > 0.3 && t > 0.0 {
+                    if last > 0.0 && t != last {
+                        switches += 1;
+                    }
+                    last = t;
+                }
+            }
+            println!("C major, F# +-11 c, vibrato {keep} tolerance {tol_c} c / {tol_ms} ms: {switches} switches F <-> G");
+            if switches > limit {
+                fails.push(format!("{switches} switches (vibrato {keep}, tolerance {tol_c} c / {tol_ms} ms)"));
+            }
+        }
+        assert!(fails.is_empty(), "flicker in a scale: {}", fails.join(", "));
+    }
+
+    /// Render a raw mono f32 48 kHz file through the engine (tool, not a check):
+    /// NYASHK_IN=in.f32 NYASHK_OUT=out.f32 NYASHK_SET="key scale speed transition vibrato(0/1) tol_c tol_ms"
+    #[test]
+    #[ignore]
+    fn render_file() {
+        let (Ok(i), Ok(o)) = (std::env::var("NYASHK_IN"), std::env::var("NYASHK_OUT")) else { return };
+        let raw = std::fs::read(&i).unwrap();
+        let x: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let v: Vec<f32> = std::env::var("NYASHK_SET").unwrap_or("4 1 15 15 1 0 0".into()).split_whitespace().map(|t| t.parse().unwrap()).collect();
+        let mut p = Params::default();
+        p.key = v[0] as usize;
+        p.scale = v[1] as usize;
+        p.retune_ms = v[2];
+        p.transition_ms = v[3];
+        p.keep_vibrato = v[4] > 0.5;
+        p.tol_cents = v[5];
+        p.tol_ms = v[6];
+        let mut e = Engine::new(48000.0, 70.0);
+        let lat = e.latency_samples() as usize;
+        let mut out = Vec::with_capacity(x.len());
+        let mut log = String::new();
+        let dbg: Vec<f64> = std::env::var("NYASHK_DBG").map(|v| v.split_whitespace().map(|t| t.parse().unwrap()).collect()).unwrap_or_default();
+        for (k, ch) in x.chunks(64).enumerate() {
+            let tt = k as f64 * 64.0 / 48000.0;
+            DBG.with(|d| d.set(dbg.len() == 2 && tt >= dbg[0] && tt <= dbg[1]));
+            e.set_params(&p);
+            for &s in ch {
+                out.push(e.process_frame([s, s], 1)[0]);
+            }
+            log += &format!("{:.4} {} {:.2} {} {:.3} {:.3}\n", k as f64 * 64.0 / 48000.0, e.meters.voiced as u8, e.meters.hz, e.meters.target, e.meters.corr, e.meters.centre);
+        }
+        let bytes: Vec<u8> = out[lat.min(out.len())..].iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&o, bytes).unwrap();
+        std::fs::write(format!("{o}.log"), log).unwrap();
     }
 
     /// Same check on real recordings (they are not shipped with the repo): set NYASHK_VOICE_DIR to a
