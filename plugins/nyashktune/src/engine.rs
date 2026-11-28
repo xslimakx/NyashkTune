@@ -1086,7 +1086,9 @@ impl Engine {
             eprintln!("F {t:.3} rms {rms_db:.0} bal {balance:.2} prev {:.1} pick {:?} keys {:?}", self.prev_tau, pick.map(|p| (p.0, (p.1 * 100.0).round() / 100.0, 69.0 + 12.0 * (self.fs_dec / p.0 as f64 / 440.0).log2())), keys.iter().map(|k| (k.0, (k.1 * 100.0).round() / 100.0)).collect::<Vec<_>>());
         }
         match pick {
-            Some((t, v)) if v > 0.45 && gate_open => {
+            // the first reading of a note must be clearer than the ones that follow it: a noisy
+            // consonant / breath onset read a fifth high (B3 as F#4) for two frames
+            Some((t, v)) if v > if self.prev_tau > 0.0 { 0.45 } else { 0.55 } && gate_open => {
                 let (a, b, c) = (self.nsdf[t - 1], self.nsdf[t], self.nsdf[t + 1]);
                 let den = a - 2.0 * b + c;
                 let sh = if den.abs() > 1e-12 { (0.5 * (a - c) / den).clamp(-1.0, 1.0) } else { 0.0 };
@@ -1356,7 +1358,16 @@ impl Engine {
         // quarter of a second. A vibrato's midpoint is where the voice is on average over about a
         // period; a stale pair's is not.
         let fresh = (0.5 * (hi + lo) - self.vib_mean).abs() < 0.3;
+        // ... and a vibrato keeps its width: the swing before this one (into the same peak or
+        // trough) is about as wide. A pair across a small step (0.6 st, too slow to be seen as a
+        // step) is as wide as the step plus the vibrato, the swings before it only the vibrato.
+        let width = hi - lo;
+        let similar = |w: f64| w.is_finite() && (w - width).abs() < 0.4 * width + 0.05;
+        // (the swing before the latest one: from the other extreme to the one before the latest)
+        let before = if th > tl { self.tp_max_prev.0 - lo } else { hi - self.tp_min_prev.0 };
+        let steady = !before.is_finite() || similar(before);
         let vibrato = fresh
+            && steady
             && hi.is_finite()
             && lo.is_finite()
             && hi > lo
@@ -1491,8 +1502,12 @@ impl Engine {
             err -= 12.0 * (err / 12.0).round();
             err *= (self.p.amount as f64).clamp(0.0, 1.0);
             let cn = self.cur_note as f32;
-            if self.states[self.cur_note.rem_euclid(12) as usize] == 5 || cn < self.p.range_lo || cn > self.p.range_hi {
-                err = 0.0; // BYPASS note, or outside the correction range: sung as it is
+            // a BYPASS note is left as sung only when the voice is on it: a note set to Pitch Up /
+            // Down (or an illegal one) whose target is a bypass note is still moved onto it (it used
+            // to be left uncorrected, off the key)
+            let on_bypass = self.states[self.cur_note.rem_euclid(12) as usize] == 5 && (basis.round() as i32 - self.cur_note).rem_euclid(12) == 0;
+            if on_bypass || cn < self.p.range_lo || cn > self.p.range_hi {
+                err = 0.0; // on a BYPASS note, or outside the correction range: sung as it is
             }
         }
 
@@ -2501,6 +2516,204 @@ mod fuzz_tests {
             println!("{r}");
         }
         assert!(report.is_empty(), "{} runs tuned to a wrong note", report.len());
+    }
+
+    /// One key / scale run for the exhaustive checks: every chromatic note G3..G4 (shuffled), each
+    /// sung up to 45 c off (with a light vibrato when `keep`), at sample rate `fs` and reference
+    /// `ref_a`. Returns what went wrong: a target outside the scale, a note that did not end on the
+    /// scale note nearest to the sung pitch, or (`exact`) an output not on that note.
+    fn scale_case(fs: f64, ref_a: f64, scale: usize, key: usize, seed0: u32, p: &Params, exact: bool, base: i32) -> Vec<String> {
+        let dur = 0.32;
+        let keep = p.keep_vibrato;
+        let mask = allowed_mask(scale, key, p.custom_mask);
+        let ok = |m: i32| (mask >> m.rem_euclid(12)) & 1 == 1;
+        let nearest = |v: f64| -> (i32, f64) {
+            let mut best = (0, 1e9);
+            for m in (v as i32 - 12)..=(v as i32 + 12) {
+                if ok(m) && (v - m as f64).abs() < best.1 {
+                    best = (m, (v - m as f64).abs());
+                }
+            }
+            let mut second = 1e9f64;
+            for m in (v as i32 - 12)..=(v as i32 + 12) {
+                if ok(m) && m != best.0 {
+                    second = second.min((v - m as f64).abs());
+                }
+            }
+            (best.0, 0.5 * (second - best.1))
+        };
+        let mut seed = seed0;
+        let mut notes: Vec<f64> = (base..=base + 12).map(|m| m as f64).collect();
+        for i in (1..notes.len()).rev() {
+            let j = ((xorshift(&mut seed) * (i + 1) as f32) as usize).min(i);
+            notes.swap(i, j);
+        }
+        let offs: Vec<f64> = notes.iter().map(|_| (xorshift(&mut seed) as f64 - 0.5) * 0.9).collect();
+        let sung_at = |k: usize| notes[k] + offs[k];
+        // the test voice is made in A = 440 Hz note numbers
+        let shift = 12.0 * (ref_a / 440.0).log2();
+        let curve = |t: f64| {
+            let k = ((t / dur) as usize).min(notes.len() - 1);
+            sung_at(k) + shift + if keep { 0.15 * (2.0 * PI * 5.5 * t).sin() } else { 0.0 }
+        };
+        let x = sung(fs, curve, dur * notes.len() as f64 + 0.25);
+        let mut e = Engine::new(fs, p.min_hz.min(70.0));
+        let lat = e.latency_samples() as usize;
+        let mut p = p.clone();
+        p.scale = scale;
+        p.key = key;
+        p.ref_a = ref_a as f32;
+        let blk = (64.0 * fs / 48000.0) as usize;
+        let mut out = Vec::with_capacity(x.len());
+        let mut tg: Vec<(f64, i32)> = Vec::new();
+        let mut dbg: Vec<(f64, bool, f64, f64, f64, f64)> = Vec::new();
+        for (i, ch) in x.chunks(blk).enumerate() {
+            e.set_params(&p);
+            for &s in ch {
+                out.push(e.process_frame([s, s], 1)[0]);
+            }
+            tg.push((i as f64 * blk as f64 / fs, if e.meters.voiced && e.meters.target > 0.0 { e.meters.target as i32 } else { 0 }));
+            dbg.push((e.centre, e.in_vib, 69.0 + 12.0 * (e.meters.hz as f64 / 440.0).max(1e-9).log2() - shift, e.tp_max.0, e.tp_min.0, e.vib_mean - shift));
+        }
+        let mut bad = Vec::new();
+        if let Some((t, m)) = tg.iter().find(|(_, m)| *m != 0 && !ok(*m)) {
+            bad.push(format!("target {m} outside the scale at {t:.2} s"));
+        }
+        for k in 0..notes.len() {
+            let (want, margin) = nearest(sung_at(k));
+            if margin < 0.2 {
+                continue;
+            }
+            let t0 = k as f64 * dur;
+            if let Some((t, m)) = tg.iter().find(|(t, m)| *t > t0 + 0.2 && *t < t0 + dur - 0.01 && *m != want) {
+                if std::env::var("TRACE").is_ok() {
+                    let prev = if k > 0 { sung_at(k - 1) } else { 0.0 };
+                    println!("   prev {prev:.2} -> {:.2}", sung_at(k));
+                    for (i, (t, m)) in tg.iter().enumerate() {
+                        if *t > t0 - 0.02 && *t < t0 + dur && i % 3 == 0 {
+                            let d = dbg[i];
+                            println!("     {:>4.0} tgt {m} det {:.2} centre {:.2} vib {} hi {:.2} lo {:.2} mean {:.2}", (t - t0) * 1000.0, d.2, d.0 - shift, d.1 as u8, d.3 - shift, d.4 - shift, d.5);
+                        }
+                    }
+                }
+                bad.push(format!("sung {:.2}: target {m} at {:.0} ms, nearest scale note {want}", sung_at(k), (t - t0) * 1000.0));
+            }
+            if exact {
+                let (flo, fhi) = (440.0 * 2f64.powf((base as f64 - 72.0) / 12.0), 440.0 * 2f64.powf((base as f64 - 52.0) / 12.0));
+                let m = (0..10).map(|j| pitch_in(&out, ((t0 + 0.12 + j as f64 * 0.0182) * fs) as usize + lat, fs, flo, fhi)).sum::<f64>() / 10.0 - shift;
+                let lim = if keep { 0.13 } else { 0.08 };
+                if (m - want as f64).abs() > lim {
+                    bad.push(format!("sung {:.2}: output {m:.2}, should be {want}", sung_at(k)));
+                }
+            }
+        }
+        bad
+    }
+
+    /// Every scale in every key, at 44.1 / 48 / 96 kHz and with A = 432 / 440 / 446 Hz, hard
+    /// (Speed 0, Vibrato Off) and with the plugin's own default settings. ~2 min: run with
+    /// `cargo test --release -- --ignored every_scale_every_key`.
+    #[test]
+    #[ignore]
+    fn every_scale_every_key() {
+        let mut hard = Params::default();
+        hard.retune_ms = 0.0;
+        hard.transition_ms = 0.0;
+        hard.keep_vibrato = false;
+        let plug = crate::NyashkTuneParams::default().engine_params();
+        let mut report = Vec::new();
+        let mut runs = 0;
+        let only: Option<(f64, usize, usize)> = std::env::var("ONLY").ok().map(|v| { let w: Vec<f64> = v.split_whitespace().map(|t| t.parse().unwrap()).collect(); (w[0], w[1] as usize, w[2] as usize) });
+        for (fs, ref_a) in [(48000.0, 440.0), (44100.0, 440.0), (96000.0, 440.0), (48000.0, 432.0), (44100.0, 446.0)] {
+            for scale in 0..CUSTOM_SCALE {
+                for key in 0..12 {
+                    if let Some((ofs, osc, okey)) = only {
+                        if ofs != fs || osc != scale || okey != key {
+                            continue;
+                        }
+                    }
+                    for (name, p, exact) in [("hard", &hard, true), ("plugin defaults", &plug, false)] {
+                        runs += 1;
+                        let seed = 1 + (scale * 12 + key) as u32 * 7 + fs as u32 % 97;
+                        let bad = scale_case(fs, ref_a, scale, key, seed, p, exact, 55);
+                        if !bad.is_empty() {
+                            report.push(format!("{fs} Hz A={ref_a} {} key {key} {name}: {}", SCALE_NAMES[scale], bad.join("; ")));
+                        }
+                    }
+                }
+            }
+        }
+        // low (bass, C2..C3) and high (soprano, G4..G5) voices, every key of the main scales
+        let mut low_hard = hard.clone();
+        low_hard.min_hz = 50.0;
+        let mut low_plug = plug.clone();
+        low_plug.min_hz = 50.0;
+        if only.is_none() {
+            for (base, ph, pp) in [(36, &low_hard, &low_plug), (67, &hard, &plug)] {
+                for scale in [1usize, 2, 6] {
+                    for key in 0..12 {
+                        for (name, p, exact) in [("hard", ph, true), ("plugin defaults", pp, false)] {
+                            runs += 1;
+                            let bad = scale_case(48000.0, 440.0, scale, key, 5 + key as u32 * 31 + base as u32, p, exact, base);
+                            if !bad.is_empty() {
+                                report.push(format!("notes from {base}, {} key {key} {name}: {}", SCALE_NAMES[scale], bad.join("; ")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for r in &report {
+            println!("{r}");
+        }
+        println!("{runs} runs, {} with problems", report.len());
+        assert!(report.is_empty());
+    }
+
+    /// Note states on the keyboard: Pitch Up / Pitch Down go to the next legal note in that
+    /// direction, Legal adds a note, Illegal removes one, Bypass leaves the voice as sung only
+    /// while it is on that note. Speed 0, every case checked on the output.
+    #[test]
+    fn note_states_do_what_they_say() {
+        let fs = 48000.0;
+        // C major; E: Pitch Up, A: Pitch Down, F#: Legal, G: Illegal, D: Bypass
+        let mut p = Params::default();
+        p.key = 0;
+        p.scale = 1;
+        p.retune_ms = 0.0;
+        p.transition_ms = 0.0;
+        p.keep_vibrato = false;
+        p.note_override[4] = 3;
+        p.note_override[9] = 4;
+        p.note_override[6] = 1;
+        p.note_override[7] = 2;
+        p.note_override[2] = 5;
+        p.note_override[1] = 3; // C#: Pitch Up, onto the bypass D
+        // (sung, expected output); legal now: C D(bypass) F F# B
+        let cases: [(f64, f64); 10] = [
+            (61.1, 62.0),  // C#, Pitch Up onto D (a bypass note): moved onto D
+            (64.2, 65.0),  // E, Pitch Up -> F
+            (63.8, 65.0),  // E (sung flat), Pitch Up -> F
+            (57.2, 54.0),  // A, Pitch Down -> F# (G illegal)
+            (66.3, 66.0),  // F#, now legal
+            (67.1, 66.0),  // G illegal -> F# (1.1) beats B? no: nearest legal F# (1.1) vs B (3.9)
+            (62.3, 62.3),  // D bypass: as sung
+            (61.9, 61.9),  // D bypass (sung a bit flat): as sung
+            (59.4, 59.0),  // B legal
+            (60.4, 60.0),  // C legal
+        ];
+        let dur = 0.4;
+        let x = sung(fs, |t| cases[((t / dur) as usize).min(cases.len() - 1)].0, dur * cases.len() as f64 + 0.2);
+        let (out, lat) = run_engine(fs, &x, &p);
+        let mut bad = Vec::new();
+        for (k, &(sung_m, want)) in cases.iter().enumerate() {
+            let m = pitch_at(&out, ((k as f64 * dur + 0.28) * fs) as usize + lat, fs);
+            if (m - want).abs() > 0.08 {
+                bad.push(format!("sung {sung_m}: output {m:.2}, want {want}"));
+            }
+        }
+        println!("{bad:?}");
+        assert!(bad.is_empty(), "{}", bad.join("; "));
     }
 
     /// Note starts after a breath: the first frames of a note (it fills only the end of the
