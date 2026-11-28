@@ -391,8 +391,8 @@ pub struct Engine {
     centre: f64,      // note centre: vibrato taken out (midpoint of its last peak and trough)
     vib_sm: f64,      // lightly smoothed pitch the vibrato turning points are found on
     vib_mean: f64,    // the pitch averaged over about a vibrato period
-    mean_fast: bool,  // vib_mean is moving faster than a vibrato moves it
     in_vib: bool,     // the voice is in a recognised vibrato (the centre is its midpoint)
+    vib_width: f64,   // peak-to-trough width of the recognised vibrato (semitones)
     vib_w: f64,       // 0..1, eased: how much of (pitch - centre) is kept as vibrato
     glide: f64,       // where the output is heading: glides onto a new note with Note Transition
     glide_note: i32,  // the note the glide was last aimed at
@@ -520,8 +520,8 @@ impl Engine {
             centre: 60.0,
             vib_sm: 60.0,
             vib_mean: 60.0,
-            mean_fast: false,
             in_vib: false,
+            vib_width: 0.0,
             vib_w: 0.0,
             glide: 0.0,
             glide_note: i32::MIN,
@@ -819,7 +819,10 @@ impl Engine {
         } else {
             self.unv_ctl += 1;
         }
-        let holding = !voiced && self.cur_voiced_hold && (self.unv_ctl as f64 * dt) < 0.025;
+        // (shorter when the held correction is large - Vibrato Off flattening a wide vibrato at a
+        // peak: a note that ends there would carry up to ~2 st of shift into its tail)
+        let hold_s = if self.meters.corr.abs() > 1.5 { 0.012 } else { 0.025 };
+        let holding = !voiced && self.cur_voiced_hold && (self.unv_ctl as f64 * dt) < hold_s;
         if !holding {
             let r = self.compute_ratio(dt, voiced, p);
             self.rate_target = r.clamp(0.25, 4.0);
@@ -1011,24 +1014,58 @@ impl Engine {
         // the first peak that is nearly as clear as the clearest one: never a multiple of the period
         let thr = 0.86 * nmax;
         let mut pick = keys.iter().copied().find(|k| k.1 >= thr);
-        // a strong 2nd harmonic (vowels "ee" / "oo", breathy voice) puts a peak at half the period
-        // that can pass the threshold: a real period repeats at least as clearly at twice its lag
-        // as at half of it, so a clearly better peak at twice the pick means the pick was half.
+        // A strong 2nd or 3rd harmonic puts a peak at a half or a third of the period that can pass
+        // the threshold: "ee" / "oo" / a breathy voice (2nd), a male "a" / "o" with its first
+        // formant on the 3rd harmonic (3rd). On VocalSet (20 singers) the pick sat at T/3 - read
+        // an octave and a fifth high, a wrong note class - for up to a second on male notes, and
+        // at T/2 for 0.1-0.2 s; the resampler then jumped by a fraction of a period.
+        // A real period repeats at every multiple of itself about equally (a little less with each
+        // lag), a fraction of it repeats well only at the multiples that land on the true period:
+        // the lags k*tau, 2k*tau are clearly clearer than the ones in between -> the period is k*tau.
+        let lim = top.min((0.75 * wlen as f64) as usize);
+        let near_max = |t: f64| -> Option<f64> {
+            let (a, b) = ((t * 0.96) as usize, (t * 1.04).ceil() as usize);
+            if b >= lim {
+                return None;
+            }
+            Some((a..=b).map(|i| self.nsdf[i]).fold(-1.0, f64::max))
+        };
         for _ in 0..2 {
-            if let Some(pk) = pick {
-                let dbl = keys.iter().copied().filter(|k| ((k.0 as f64) / (2.0 * pk.0 as f64)).ln().abs() < 0.06).max_by(|a, b| a.1.total_cmp(&b.1));
-                // ... and the half-period pick shows itself at 3x: that is 1.5 true periods (a dip)
-                let near_max = |t: f64| -> Option<f64> {
-                    let (a, b) = ((t * 0.96) as usize, (t * 1.04).ceil() as usize);
-                    if b >= top {
-                        return None;
-                    }
-                    Some((a..=b).map(|i| self.nsdf[i]).fold(-1.0, f64::max))
-                };
-                match dbl {
-                    Some(d) if d.1 > pk.1 + 0.04 && near_max(3.0 * pk.0 as f64).map_or(d.1 > pk.1 + 0.2, |v3| d.1 > v3 + 0.12) => pick = Some(d),
-                    _ => break,
+            let Some(pk) = pick else { break };
+            let t = pk.0 as f64;
+            let mut best: Option<(usize, f64)> = None;
+            for k in [2usize, 3] {
+                if k as f64 * t > max_tau as f64 * 1.04 {
+                    continue;
                 }
+                let (mut sa, mut na, mut sb, mut nb) = (0.0f64, 0usize, 0.0f64, 0usize);
+                for m in 1..=2 * k {
+                    let v = if m == 1 { Some(pk.1) } else { near_max(m as f64 * t) };
+                    if let Some(v) = v {
+                        if m % k == 0 {
+                            sa += v;
+                            na += 1;
+                        } else {
+                            sb += v;
+                            nb += 1;
+                        }
+                    }
+                }
+                if na == 0 || nb == 0 {
+                    continue;
+                }
+                let gain = sa / na as f64 - sb / nb as f64;
+                // (and the first candidate lag itself must be clearly better than the pick)
+                let first = near_max(k as f64 * t).unwrap_or(-1.0);
+                let need = if k == 2 { 0.03 } else { 0.07 };
+                if gain > need && first > pk.1 + 0.02 && best.map_or(true, |b| gain > b.1) {
+                    best = Some((k, gain));
+                }
+            }
+            let Some((k, _)) = best else { break };
+            match keys.iter().copied().filter(|q| ((q.0 as f64) / (k as f64 * t)).ln().abs() < 0.06).max_by(|a, b| a.1.total_cmp(&b.1)) {
+                Some(q) if q.1 >= pk.1 => pick = Some(q),
+                _ => break,
             }
         }
         // continuity: a peak right at the period we follow wins when it is about as clear (stops
@@ -1230,13 +1267,20 @@ impl Engine {
         // ~12 ms, switch - fast slides and detector octave slips used to hold the old note and pull
         // the voice 2-12 st. Being away is what must last, not one particular new note.
         let tol = (self.p.tol_cents as f64 / 100.0).clamp(0.0, 0.4);
+        // Inside a recognised vibrato the plain pitch swings up to +-1.5 st around the centre on
+        // its own: a +-1 st vibrato sits a whole semitone from its note at every peak and used to
+        // switch the note there. The centre decides; a real jump ends the vibrato at once (the
+        // step rule in compute_ratio forgets its turning points).
+        let raw = if self.in_vib { basis } else { raw };
         if let Some((rb, rbd)) = self.target_for(raw) {
-            if rb != cur && (raw - cur as f64).abs() - rbd > 0.9 + tol {
+            let away = (raw - cur as f64).abs();
+            if rb != cur && away - rbd > 0.9 + tol {
                 // counted only once the pitch has stopped sliding fast (> 25 st/s: a slide passes
-                // other notes; a vibrato never moves that fast)
-                if self.far_note != rb {
-                    self.far_age = 0.0;
-                }
+                // other notes; a vibrato never moves that fast); the correction is held meanwhile
+                // (see `pending` in compute_ratio), so a fast slide comes through whole.
+                // Counted from when the voice left, whichever note it is nearest now: a slide that
+                // ends right between two notes (69 -> 61.5) flips that note every few ms, and
+                // restarting the count each time held the old note - and a 1.6 st pull - for 100 ms.
                 self.far_note = rb;
                 if self.n_slope.abs() < 25.0 {
                     self.far_age += dt;
@@ -1245,7 +1289,12 @@ impl Engine {
                 self.far_note = i32::MIN;
                 self.far_age = 0.0;
             }
-            if self.far_note == rb && self.far_age >= 0.012 {
+            // A voice that is swinging (a turning point in the last 0.3 s) but whose vibrato is not
+            // recognised yet - the first swings of a note - reaches 0.9 st from its note at a peak
+            // for 20-40 ms: wait a little longer there, or the note flipped at every early swing.
+            let swinging = !self.in_vib && (self.tp_max.0.is_finite() || self.tp_min.0.is_finite()) && self.clock - self.tp_max.1.max(self.tp_min.1) < 0.3;
+            let hold = if swinging && away < 1.6 { 0.05 } else { 0.012 };
+            if self.far_note == rb && self.far_age >= hold {
                 switch(self, rb);
                 self.note_sm = raw;
                 self.centre = raw;
@@ -1304,16 +1353,15 @@ impl Engine {
         self.clock += dt;
         let t = self.clock;
         self.vib_sm += (midi - self.vib_sm) * (1.0 - (-dt / 0.008).exp());
-        let mean_before = self.vib_mean;
         self.vib_mean += (midi - self.vib_mean) * (1.0 - (-dt / 0.06).exp());
-        // the average pitch moving faster than any vibrato can move it (> 10 st/s; a 5.5 Hz
-        // vibrato of +-0.6 st moves it ~9): a step to another note, its old turning points go
-        // (once, when it starts: the turning points found after that are the new note's)
-        let fast = dt > 0.0 && ((self.vib_mean - mean_before) / dt).abs() > 10.0;
-        if fast && !self.mean_fast {
-            self.forget_turns();
-        }
-        self.mean_fast = fast;
+        // (A step to another note used to be found from how fast this average moved (> 10 st/s)
+        // and the turning points were forgotten. A classical / pop vibrato of +-0.7..1 st moves it
+        // 12-18 st/s, so a wide vibrato was taken for a step on every swing and never recognised:
+        // the target flipped to the neighbouring note twice per cycle - a warble in both Vibrato
+        // modes - and Vibrato On flattened it instead of keeping it. On VocalSet that was 22 % of
+        // the time on the female vibrato takes. A pair of turning points across a step is now
+        // told apart by `fresh` and `steady` below; a jump is still caught by the step rule in
+        // compute_ratio.)
         let s = self.vib_sm;
         const TURN: f64 = 0.06; // 6 c back from the extreme = a turning point
         if self.rising {
@@ -1357,7 +1405,9 @@ impl Engine {
         // scale note on the wrong side (sung 56.96 in C minor pentatonic went to G, not Bb) for a
         // quarter of a second. A vibrato's midpoint is where the voice is on average over about a
         // period; a stale pair's is not.
-        let fresh = (0.5 * (hi + lo) - self.vib_mean).abs() < 0.3;
+        // (the 60 ms average still swings with a wide vibrato: +-0.43 st on a +-1 st one, so the
+        // allowance grows with the width)
+        let fresh = (0.5 * (hi + lo) - self.vib_mean).abs() < 0.3 + 0.25 * (hi - lo).max(0.0);
         // ... and a vibrato keeps its width: the swing before this one (into the same peak or
         // trough) is about as wide. A pair across a small step (0.6 st, too slow to be seen as a
         // step) is as wide as the step plus the vibrato, the swings before it only the vibrato.
@@ -1371,16 +1421,21 @@ impl Engine {
             && hi.is_finite()
             && lo.is_finite()
             && hi > lo
-            && hi - lo < 2.0
+            // up to +-1.5 st: an operatic vibrato reaches +-1 st and a little more
+            && hi - lo < 3.0
             && (0.03..=0.25).contains(&half)
             // the next turn is due within about half a period: if it does not come, the voice has
             // settled (on this note or a new one) and the vibrato is over
             && t - th.max(tl) < (1.4 * half).max(0.06)
             // still inside the band of its last peak and trough: after a step to another note the
             // old peak / trough must not pull the centre back half-way
-            && s > lo - 0.15
-            && s < hi + 0.15;
+            // (a vibrato's swings are not all equally wide: a little more room for wide ones)
+            && s > lo - 0.15 - 0.15 * width
+            && s < hi + 0.15 + 0.15 * width;
         self.in_vib = vibrato;
+        if vibrato {
+            self.vib_width = width;
+        }
         let target = if vibrato { 0.5 * (hi + lo) } else { s };
         self.centre += (target - self.centre) * (1.0 - (-dt / 0.025).exp());
     }
@@ -1442,7 +1497,9 @@ impl Engine {
         } else {
             self.note_sm += (midi - self.note_sm) * (1.0 - (-dt / 0.010).exp());
         }
-        if (self.note_sm - self.centre).abs() > 1.2 {
+        // (inside a recognised vibrato the voice swings up to half its width from the centre)
+        let leave = if self.in_vib { (0.5 * self.vib_width + 0.6).max(1.2) } else { 1.2 };
+        if (self.note_sm - self.centre).abs() > leave {
             self.centre = self.note_sm; // left the vibrato: follow at once
             self.forget_turns();
         }
@@ -1520,7 +1577,13 @@ impl Engine {
         // (that was the "note hangs and drags" feeling: up to half a semitone of pull for 200 ms).
         let pending = (self.cand_note != i32::MIN && self.cand_note != self.cur_note) || self.far_note != i32::MIN;
         if pending && err.abs() > self.corr_sm.abs() {
-            // hold
+            // hold - and while the voice slides fast to another note, let the held correction go
+            // (~30 ms): the slide comes through as sung. Held as it was, a slide that starts on a
+            // vibrato peak (Vibrato Off flattens it: up to ~1.6 st of correction at that moment)
+            // carried that pull through the whole slide - 100 ms at 1.6 st on VocalSet.
+            if self.n_slope.abs() > 25.0 {
+                self.corr_sm *= (-dt / 0.03).exp();
+            }
         } else if tau < 0.0005 {
             self.corr_sm = err;
         } else {
@@ -1942,6 +2005,101 @@ mod fuzz_tests {
     /// Vibrato handling: with Vibrato Off and Speed 0 a wobbly voice comes out dead flat on the note
     /// and a note change is an instant step; with Vibrato On the note centre is corrected and the
     /// singer's vibrato is kept (Depth 100 %), flattened (0 %) or widened (200 %).
+    /// A wide (operatic / pop ballad) vibrato of +-1 st: the note stays the same through every swing
+    /// in both Vibrato modes (it used to flip to the neighbouring note twice per cycle - the mean
+    /// moved like a step - and Vibrato On flattened it instead of keeping it). Found on VocalSet.
+    #[test]
+    fn wide_vibrato_stays_on_its_note() {
+        let fs = 48000.0;
+        let vib = |t: f64| 1.0 * (2.0 * PI * 5.5 * t).sin();
+        let x = sung(fs, move |t| 57.25 + vib(t), 3.0);
+        for keep in [true, false] {
+            let mut p = Params::default();
+            p.scale = 0;
+            p.keep_vibrato = keep;
+            if !keep {
+                p.retune_ms = 0.0;
+                p.transition_ms = 0.0;
+            }
+            let mut e = Engine::new(fs, 70.0);
+            let lat = e.latency_samples() as usize;
+            let (mut flips, mut last) = (0, 0.0f32);
+            let mut out = Vec::with_capacity(x.len());
+            for (k, ch) in x.chunks(64).enumerate() {
+                e.set_params(&p);
+                for &s in ch {
+                    out.push(e.process_frame([s, s], 1)[0]);
+                }
+                let t = k as f64 * 64.0 / fs;
+                if t > 0.6 && e.meters.voiced {
+                    if last != 0.0 && e.meters.target != last {
+                        flips += 1;
+                    }
+                    last = e.meters.target;
+                }
+            }
+            // the output: the note (57) plus the singer's own vibrato (On) or flat (Off)
+            let k = if keep { 1.0 } else { 0.0 };
+            let (mut sum, mut n) = (0.0, 0);
+            let mut t = 0.8;
+            while t < 2.8 {
+                sum += (pitch_at(&out, (t * fs) as usize + lat, fs) - 57.0 - k * vib(t)).abs();
+                n += 1;
+                t += 0.01;
+            }
+            let avg = sum / n as f64 * 100.0;
+            println!("+-1 st vibrato, Vibrato {}: {flips} note changes after 0.6 s, output off by {avg:.1} c on average", if keep { "On" } else { "Off" });
+            assert!(flips == 0, "the note flipped {flips} times inside a vibrato");
+            assert!(last == 57.0, "wrong note {last}");
+            assert!(avg < 15.0, "output off by {avg:.1} c");
+        }
+    }
+
+    /// A male vowel with its first formant on the 3rd harmonic: the pitch must not be read at a
+    /// third of the period (an octave and a fifth high - a wrong note class) or at half of it.
+    #[test]
+    fn strong_third_harmonic_is_not_the_pitch() {
+        let fs = 48000.0;
+        let n = (fs * 2.0) as usize;
+        // (VocalSet male "a": NSDF 0.86 at T/3 and 2T/3, 0.98 at T - harmonics 3 and 6 carry it;
+        // a little jitter lowers the long lags as in a real voice)
+        let amps = [0.12, 0.18, 1.0, 0.2, 0.12, 0.55, 0.08, 0.05, 0.25];
+        let (mut ph, mut rng, mut jit) = (0.0f64, 0x9E37_79B9u32, 0.0f64);
+        let x: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs;
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                jit += ((rng as f64 / u32::MAX as f64 - 0.5) * 0.02 - jit) * 0.002;
+                let m = 50.6 + 0.35 * (2.0 * PI * 5.2 * t).sin() + 0.2 * (2.0 * PI * 0.6 * t).sin() + 40.0 * jit;
+                ph += 440.0 * 2f64.powf((m - 69.0) / 12.0) / fs;
+                let v: f64 = amps.iter().enumerate().map(|(h, a)| a * (2.0 * PI * (h + 1) as f64 * ph).sin()).sum();
+                (0.12 * v) as f32
+            })
+            .collect();
+        let mut p = Params::default();
+        p.scale = 0;
+        p.min_hz = 55.0;
+        let mut e = Engine::new(fs, 55.0);
+        let (mut bad, mut tot) = (0, 0);
+        for (k, ch) in x.chunks(64).enumerate() {
+            e.set_params(&p);
+            for &s in ch {
+                e.process_frame([s, s], 1);
+            }
+            if k as f64 * 64.0 / fs > 0.2 && e.meters.voiced {
+                tot += 1;
+                let m = 69.0 + 12.0 * (e.meters.hz as f64 / 440.0).log2();
+                if (m - 50.6).abs() > 1.5 {
+                    bad += 1;
+                }
+            }
+        }
+        println!("strong 3rd harmonic: {bad} of {tot} readings off");
+        assert!(tot > 1000 && bad * 200 < tot, "{bad} of {tot} readings off the pitch");
+    }
+
     #[test]
     fn vibrato_is_kept_or_flattened() {
         let fs = 48000.0;
@@ -2873,7 +3031,10 @@ mod fuzz_tests {
                     if e.meters.voiced {
                         maxc = maxc.max(c);
                     }
-                    if e.meters.voiced && c > lim {
+                    // (Vibrato Off flattens a recognised vibrato onto its note: a +-1.2 st one is
+                    // pulled up to its half-width on top, by design)
+                    let lim_now = lim + if !keep && e.in_vib { 0.5 * e.vib_width as f32 } else { 0.0 };
+                    if e.meters.voiced && c > lim_now {
                         run += 1;
                         worst = worst.max(run);
                     } else {
