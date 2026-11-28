@@ -10,60 +10,60 @@ Tested on real voices: VocalSet, 20 professional singers (9 female, 11 male), 11
 
 ## NyashkTune 3.0.2
 
-Точність тюну в тональності. Перевірено на всіх 16 гамах у всіх 12 тональностях: 2064 прогони, частоти дискретизації 44,1 / 48 / 96 kHz, A = 432 / 440 / 446 Гц, низькі (C2–C3), середні й високі (до G5) голоси, ноти в гамі й поза нею, заспівані до 45 центів мимо. Скрізь ціль — нота гами, найближча до заспіваної, а при Speed 0 вихід точно на ній.
+Tuning accuracy in a key. Checked on all 16 scales in all 12 keys: 2064 runs, sample rates 44.1 / 48 / 96 kHz, A = 432 / 440 / 446 Hz, low (C2–C3), middle and high (up to G5) voices, notes in and out of the scale, sung up to 45 cents off. Everywhere the target is the scale note nearest to what was sung, and at Speed 0 the output lands exactly on it.
 
-- **Початок ноти більше не «стрибає» на сусідню ноту.** Перші 10–20 мс ноти після вдиху детектор читав на 1–2,6 півтона вище, а шумний початок (приголосна, вдих) іноді на квінту вище. Тому в E major нота B часто починалась на C# (або F#) і за 30–80 мс поверталась назад. Тепер такі кадри не враховуються. На реальному записі в E major з налаштуваннями за замовчуванням таких перескоків «туди-назад» стало 7 замість 26, частка часу поза тональністю — 7,1 % замість 10,8 % (решта — плавні переходи між нотами, Note Transition 40 мс).
-- **Tolerance тепер працює і в гамі, а не лише в Chromatic.** Межа між двома нотами гами, що стоять через тон (B і C# в E major), рахувалась як між сусідніми півтонами. Тому Tolerance Cents / Time там нічого не робили, і голос на C перемикався B ↔ C# (стрибок на цілий тон) кілька разів на секунду. Тепер межа рахується справжня, а захист від мерехтіння більший для більших стрибків.
-- **Vibrato On: правильна нота після кроку.** Після переходу на сусідню ноту «центр» вібрато міг скластися зі старої і нової ноти, і на 0,1–0,25 с вибиралась нота гами з іншого боку (наприклад, G замість Bb або E замість D#). Тепер вібрато визнається, тільки якщо його коливання повторюються з тією самою шириною.
-- **Pitch Up / Pitch Down на ноту Bypass.** Якщо нота з Pitch Up / Down вела на ноту в стані Bypass, голос лишався як заспіваний, тобто поза тональністю. Тепер його ставить на ту ноту, а Bypass діє лише тоді, коли голос справді на ній.
+- **A note start no longer "jumps" to the neighbouring note.** The detector read the first 10–20 ms of a note after a breath 1–2.6 semitones high, and a noisy start (a consonant, a breath) sometimes a fifth high. So in E major a B often started on C# (or F#) and came back after 30–80 ms. Such frames are now ignored. On a real E major recording with the default settings these back-and-forth jumps went from 26 to 7, and the share of time out of key from 10.8 % to 7.1 % (the rest are smooth transitions between notes, Note Transition 40 ms).
+- **Tolerance now works in a scale too, not only in Chromatic.** The border between two scale notes a whole tone apart (B and C# in E major) was computed as if they were neighbouring semitones. So Tolerance Cents / Time did nothing there, and a voice on C switched B ↔ C# (a whole-tone jump) several times a second. The border is now the real one, and the anti-flicker guard is larger for larger jumps.
+- **Vibrato On: the right note after a step.** After a move to the neighbouring note the vibrato "centre" could be made of the old and the new note, and for 0.1–0.25 s the scale note on the other side was chosen (for example, G instead of Bb or E instead of D#). A vibrato is now accepted only if its swings repeat with the same width.
+- **Pitch Up / Pitch Down onto a Bypass note.** If a Pitch Up / Down note led to a note set to Bypass, the voice stayed as sung, i.e. out of key. Now it is put on that note, and Bypass applies only when the voice really is on it.
 
 ## NyashkTune 3.0.1
 
-Перевірка на стабільність і доведення ядра 3.0.
+Stability check and finishing touches to the 3.0 core.
 
-- Менша затримка: ступінь формант тепер 11 мс замість 21 мс, корекція формант така сама (виміряно на голосній при зсуві ±4 півтони). Загальна затримка: ≈ 38 мс для Generic (було ≈ 48 мс у 3.0.0 і ≈ 40 мс у 2.x), ≈ 19 мс для Soprano, ≈ 48 мс для Bass.
-- Короткі провали детектора посеред ноти (кілька мс придиху, пропущений кадр) більше не відпускають корекцію: раніше на 10–20 мс могла проскочити неприкладена висота.
-- Стерео-вокал у протифазі (сума каналів гасить голос) тепер відстежується: аналіз автоматично бере різницю каналів.
-- Новий тест стабільності: 44.1 / 48 / 88.2 / 96 / 192 кГц, моно і стерео, тиша, DC, шум, свіп 40 Гц–2 кГц, квадрат на 0 дБ, денормали, NaN / Inf у вході, вокал — вихід завжди скінченний і без перевантаження, тиша лишається тишею, голова читання не виходить за своє вікно. Нуль алокацій в аудіопотоці; блок 64 при 48 кГц — у середньому 2.2 % бюджету, найважчий 6 %.
-- Підготовка до нових версій Rust (жодних змін у роботі).
+- Lower latency: the formant stage is now 11 ms instead of 21 ms, with the same formant correction (measured on a vowel shifted by ±4 semitones). Total latency: ≈ 38 ms for Generic (was ≈ 48 ms in 3.0.0 and ≈ 40 ms in 2.x), ≈ 19 ms for Soprano, ≈ 48 ms for Bass.
+- Short detector dropouts in the middle of a note (a few ms of breath, a missed frame) no longer let go of the correction: before, the uncorrected pitch could slip through for 10–20 ms.
+- A stereo vocal in opposite phase (the sum of the channels cancels the voice) is now tracked: the analysis automatically takes the difference of the channels.
+- A new stability test: 44.1 / 48 / 88.2 / 96 / 192 kHz, mono and stereo, silence, DC, noise, a 40 Hz–2 kHz sweep, a 0 dB square wave, denormals, NaN / Inf in the input, vocals — the output is always finite and never overloads, silence stays silent, the read head never leaves its window. Zero allocations on the audio thread; block 64 at 48 kHz — 2.2 % of the budget on average, 6 % for the heaviest block.
+- Preparation for newer Rust versions (no change in behaviour).
 
 ## NyashkTune 3.0.0
 
-Нове ядро тюну — метод класичного real-time тюнера (як в Auto-Tune: ресемплінг із повтором / пропуском цілих періодів голосу).
+A new tuning core — the method of the classic real-time tuner (as in Auto-Tune: resampling with whole periods of the voice repeated / skipped).
 
-- Прибрано «стук» і випадкову басову ноту. На вокалі з придихом і ревером детектор висоти інколи читав ноту в кілька разів нижче (жіночий голос 420 Гц як 84 Гц на кількасот мс), і синтез гранами збирав голос із цим хибним кроком — низький гул до +51 дБ на 40–110 Гц. Тепер зсув висоти робиться ресемплінгом, а перескоки — тільки на цілу кількість періодів у точці, де форма хвилі збігається найкраще, з кросфейдом. Навіть помилка детектора на октаву не ламає звук. На тестовому вокалі з придихом і ревером зайвого басу більше немає.
-- Новий детектор висоти (McLeod, NSDF): бере найкоротший період, що чисто повторюється, плюс захист від помилок на октаву на стику двох нот. Помилки «на октаву нижче» на вокалі з придихом і ревером: жіночий 487 → 3, чоловічий 99 → 37 блоків з ~22 000. Чистий голос і бас — 0, як і раніше.
-- Корекція формант (Formant Corrected) — окремою спектральною ступенню після зсуву.
-- Затримка трохи більша: ≈ 40–50 мс замість ≈ 30–40 мс (DAW компенсує автоматично).
-- Процесор той самий (~2.6 % на блоці 64), алокацій в аудіопотоці нуль.
+- Removed the "knock" and the random bass note. On a breathy vocal with reverb the pitch detector sometimes read the note several times too low (a 420 Hz female voice as 84 Hz for a few hundred ms), and the grain synthesis built the voice with that wrong period — a low rumble of up to +51 dB at 40–110 Hz. Now the pitch is shifted by resampling, and jumps are made only by a whole number of periods, at the point where the waveform matches best, with a crossfade. Even an octave error of the detector does not break the sound. The test breathy vocal with reverb has no extra bass any more.
+- A new pitch detector (McLeod, NSDF): takes the shortest period that repeats cleanly, plus protection against octave errors where two notes meet. "Octave low" errors on a breathy vocal with reverb: female 487 → 3, male 99 → 37 blocks out of ~22,000. Clean voice and bass — 0, as before.
+- Formant correction (Formant Corrected) — as a separate spectral stage after the shift.
+- Slightly higher latency: ≈ 40–50 ms instead of ≈ 30–40 ms (the DAW compensates automatically).
+- Same CPU use (~2.6 % at block size 64), zero allocations on the audio thread.
 
 ## NyashkTune 2.0.9
 
-- Прибрано писк/клацання, яке з'являлося «через раз», і в рендері теж. Коли низька нота починалася одразу після вдиху чи приголосної, перший гран голосу виходив набагато довшим за попередні й обрізався посеред вікна — різкий клац. Чи влучало це, залежало від того, з якого семпла почалося відтворення, тому один рендер був чистий, а наступний ні. Тепер такий гран просто стартує на кілька мс пізніше й плавно наздоганяє. На 16 рендерах з різних точок старту: вокал, опущений на октаву, 187 → 0 клацань, на квінту 85 → 0, звичайний вокал і так 0. Додано тест на це.
+- Removed the squeak/click that came "every other time", in renders too. When a low note started right after a breath or a consonant, the first grain of the voice came out much longer than the ones before and was cut off in the middle of its window — a sharp click. Whether it hit depended on the sample playback started from, so one render was clean and the next was not. Now such a grain just starts a few ms later and smoothly catches up. Over 16 renders from different start points: a vocal pitched down an octave, 187 → 0 clicks; a fifth down, 85 → 0; a normal vocal was 0 already. Added a test for it.
 
 ## NyashkTune 2.0.8
 
-- Тюн більше не тріщить і не «лагає» час від часу. Головна причина: у кожному аудіоблоці бралося глобальне блокування (лишилося від демо-режиму для скріншотів), спільне для всіх копій плагіна. Коли Bitwig обробляв дві доріжки з Тюном паралельно, один аудіопотік чекав на інший, і блок не встигав — звідси випадкові писки «через раз», яких немає в рендері. Тепер перевірка без блокувань.
-- Удвічі менше навантаження на процесор і рівніше: пошук висоти оновлюється по семплу замість великого розрахунку раз на 4 мс, FFT корекції формант — на SIMD (rustfft), вікно грана без косинуса на кожен семпл. На вокалі з блоком 64: середнє 40 → 20 мкс, найважчий блок 183 → 81 мкс. Звук той самий (різниця нижче −78 дБ, ноти збігаються 1:1), алокацій в аудіопотоці нуль.
+- The tuner no longer crackles or "lags" from time to time. The main cause: every audio block took a global lock (left over from the screenshot demo mode) shared by all copies of the plugin. When Bitwig processed two tracks with Tune in parallel, one audio thread waited for the other and the block missed its deadline — hence the random squeaks "every other time" that are not in the render. The check is now lock-free.
+- Half the CPU load, and more even: the pitch search is updated per sample instead of one big computation every 4 ms, the formant correction FFT uses SIMD (rustfft), the grain window has no cosine per sample. On a vocal at block size 64: average 40 → 20 µs, the heaviest block 183 → 81 µs. The sound is the same (difference below −78 dB, the notes match 1:1), zero allocations on the audio thread.
 
 ## NyashkTune 2.0.7
 
-- Кілька вікон наших плагінів тепер відкриваються одразу: друге вікно більше не чекає ~1.5 с, а перше не закривається й не відкривається заново. Раніше кожне вікно чекало, поки закриються всі інші вікна в процесі, тепер — лише своє попереднє (відкриття 1511 → 3 мс, закриття 1005 → 21 мс).
+- Several windows of our plugins now open at once: the second window no longer waits ~1.5 s, and the first one no longer closes and reopens. Before, each window waited for all other windows in the process to close, now only for its own previous one (opening 1511 → 3 ms, closing 1005 → 21 ms).
 
 ## NyashkTune 2.0.6
 
-- Formant Correction більше не приглушує верх: коли тюн зсуває ноту, вокал губив 1.5–2.3 дБ вище 3 кГц («повітря», дихання, шум голосу гасили одне одного між сусідніми гранами PSOLA). Тепер гран ресемплиться на коефіцієнт зсуву (сусідні грани складаються в фазі, як без зсуву), а форманти повертаються на місце через спектральну обвідну. На реальному вокалі: 3–6 кГц −1.5 → −0.3 дБ, 6–12 кГц −1.6 → −0.4 дБ, точність нот та сама. CPU ≈ +1 % реального часу.
+- Formant Correction no longer dulls the top end: when the tuner shifted a note, the vocal lost 1.5–2.3 dB above 3 kHz ("air", breath and voice noise cancelled out between neighbouring PSOLA grains). Now the grain is resampled by the shift ratio (neighbouring grains add up in phase, as with no shift), and the formants are put back in place through the spectral envelope. On a real vocal: 3–6 kHz −1.5 → −0.3 dB, 6–12 kHz −1.6 → −0.4 dB, the same note accuracy. CPU ≈ +1 % of real time.
 
 ## NyashkTune 2.0.5
 
-- Голос, опущений на октаву (−12), тепер коригується: детектор шукає висоту від 40 Гц (було від 50 Гц), а пресет Voice Range «Bass» починається з G1 (було C2). Раніше такий голос на найнижчих нотах приблизно чверть часу не розпізнавався і проходив без корекції.
+- A voice pitched down an octave (−12) is now corrected: the detector searches for the pitch from 40 Hz (was 50 Hz), and the "Bass" Voice Range preset starts at G1 (was C2). Before, such a voice on the lowest notes was not recognised about a quarter of the time and passed through uncorrected.
 
 ## NyashkTune 2.0.4
 
-- Виправлено стрибки на октаву:
-  - ноти вище 1000 Гц (високий жіночий вокал, фальцет, неправильно виставлений діапазон) детектор читав на октаву нижче, і звук на них міг падати на октаву. Тепер він завжди шукає висоту до 1600 Гц;
-  - на початку ноти, коли друга гармоніка сильніша за основну (голосні «і», «у», слабка основна частота), детектор іноді на 10–30 мс брав октаву вище. Тепер вибирається найчистіший збіг, а не перший, а кадри на стику двох нот із сумнівним октавним стрибком пропускаються.
-- Новий тест: високі ноти над діапазоном і слабка основна частота — 0 октавних помилок (стара версія — 338 блоків).
+- Fixed octave jumps:
+  - the detector read notes above 1000 Hz (high female vocals, falsetto, a wrongly set range) an octave low, and the sound on them could drop an octave. It now always searches for the pitch up to 1600 Hz;
+  - at the start of a note, when the second harmonic is stronger than the fundamental (the vowels "ee", "oo", a weak fundamental), the detector sometimes took the octave above for 10–30 ms. Now the cleanest match is chosen rather than the first one, and frames with a doubtful octave jump where two notes meet are skipped.
+- New test: high notes above the range and a weak fundamental — 0 octave errors (the old version — 338 blocks).
 
 ## NyashkTune 2.0.3
 
