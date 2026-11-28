@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "nyashktune"
-version = "3.0.2"
+version = "3.0.3"
 dependencies = [
  "baseview",
  "nih_plug",
