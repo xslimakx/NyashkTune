@@ -1122,10 +1122,26 @@ impl Engine {
             let t = (self.w as f64 - (wlen * self.decim) as f64 / 2.0) / self.fs;
             eprintln!("F {t:.3} rms {rms_db:.0} bal {balance:.2} prev {:.1} pick {:?} keys {:?}", self.prev_tau, pick.map(|p| (p.0, (p.1 * 100.0).round() / 100.0, 69.0 + 12.0 * (self.fs_dec / p.0 as f64 / 440.0).log2())), keys.iter().map(|k| (k.0, (k.1 * 100.0).round() / 100.0)).collect::<Vec<_>>());
         }
+        // A voice keeps repeating: eight periods on (7 ms at 1.1 kHz) its NSDF has hardly dropped.
+        // A breath / "s" / "sh" with a resonance - a narrow band of noise, found on a real vocal
+        // around 1.1 kHz at the end of notes - looks like a pure tone over one period but drifts
+        // in phase, and fades with every period (0.86, 0.78, 0.68 ... 0.43 at eight). That was
+        // read as a voiced C#6 for up to 120 ms after a note, and the target jumped two octaves.
+        // (Only for high readings: lower down eight periods do not fit in the window.)
+        let resonance = pick.map_or(false, |(t, v)| {
+            let tf = t as f64;
+            if self.fs_dec / tf < 600.0 {
+                return false;
+            }
+            near_max(8.0 * tf).map_or(false, |v8| v - v8 > 0.3)
+        });
+        // a jump of more than an octave up from the note we follow must be as clear as a first
+        // reading (a resonance after a note started at 0.46, just over the follow threshold)
+        let leap = self.prev_tau > 0.0 && pick.map_or(false, |(t, _)| (t as f64) < 0.5 * self.prev_tau);
         match pick {
             // the first reading of a note must be clearer than the ones that follow it: a noisy
             // consonant / breath onset read a fifth high (B3 as F#4) for two frames
-            Some((t, v)) if v > if self.prev_tau > 0.0 { 0.45 } else { 0.55 } && gate_open => {
+            Some((t, v)) if v > if self.prev_tau > 0.0 && !leap { 0.45 } else { 0.55 } && gate_open && !resonance => {
                 let (a, b, c) = (self.nsdf[t - 1], self.nsdf[t], self.nsdf[t + 1]);
                 let den = a - 2.0 * b + c;
                 let sh = if den.abs() > 1e-12 { (0.5 * (a - c) / den).clamp(-1.0, 1.0) } else { 0.0 };
@@ -2053,6 +2069,52 @@ mod fuzz_tests {
             assert!(last == 57.0, "wrong note {last}");
             assert!(avg < 15.0, "output off by {avg:.1} c");
         }
+    }
+
+    /// A breath / sibilant with a resonance (narrow-band noise around 1.1 kHz, found after the
+    /// notes of a real male vocal) right after a sung note is not a voice: it used to be read as a
+    /// voiced C#6 for up to 120 ms and the target jumped two octaves up.
+    #[test]
+    fn noise_resonance_after_a_note_is_not_voiced() {
+        let fs = 48000.0;
+        let mut x = sung(fs, |_| 59.0, 0.6);
+        // two-pole resonator on white noise, centre 1140 Hz, Q ~ 15
+        let (f, q) = (1140.0f64, 15.0f64);
+        let w = 2.0 * PI * f / fs;
+        let r = 1.0 - w / (2.0 * q);
+        let (a1, a2) = (2.0 * r * w.cos(), -r * r);
+        let (mut y1, mut y2, mut seed) = (0.0f64, 0.0f64, 12345u32);
+        for _ in 0..(0.25 * fs) as usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let n = seed as f64 / u32::MAX as f64 - 0.5;
+            let y = n * 0.02 + a1 * y1 + a2 * y2;
+            y2 = y1;
+            y1 = y;
+            x.push(y as f32);
+        }
+        let mut p = Params::default();
+        p.scale = 0;
+        p.min_hz = 55.0;
+        let mut e = Engine::new(fs, 55.0);
+        let lat = e.latency_samples() as usize;
+        let (mut high, mut n) = (0, 0);
+        for (k, ch) in x.chunks(64).enumerate() {
+            e.set_params(&p);
+            for &s in ch {
+                e.process_frame([s, s], 1);
+            }
+            let t = (k * 64) as f64 - lat as f64;
+            if t > 0.65 * fs {
+                n += 1;
+                if e.meters.voiced && e.meters.hz > 700.0 {
+                    high += 1;
+                }
+            }
+        }
+        println!("noise resonance: {high} of {n} blocks read as a voice above 700 Hz");
+        assert!(high * 6 < n, "{high} of {n} blocks read as a high voice");
     }
 
     /// A male vowel with its first formant on the 3rd harmonic: the pitch must not be read at a

@@ -1,3 +1,11 @@
+## NyashkTune 3.0.4
+
+Checked on a real male vocal in E major (sung partly off the key):
+
+- The tuner itself held up: at Speed 0 the output is on an E major note all the time (no off-key stretch of 50 ms or more), with the default settings only four 60 ms glides into a note.
+- **No more C#6 after the end of a note.** A breath / "s" / "sh" with a resonance around 1.1 kHz at the end of notes was read as a voiced C#6 for up to 120 ms: the display jumped two octaves up and the target followed. A voice repeats almost as clearly eight periods on; a resonance of noise fades with every period - such readings are now unvoiced. A jump of more than an octave up from the note being followed must also be as clear as the first reading of a note. False high readings on that vocal: 343 → 61 blocks; no effect on real singing (VocalSet, 20 singers: the same voiced time and note accuracy).
+- New test: a noise resonance after a sung note is not read as a voice.
+
 ## NyashkTune 3.0.3
 
 Tested on real voices: VocalSet, 20 professional singers (9 female, 11 male), 119 song excerpts (about 25 min), sung straight and with vibrato. Every take was run through the tuner in two modes (defaults, and hard: Speed 0 / Vibrato Off), and the output was checked with an independent pitch tracker.
